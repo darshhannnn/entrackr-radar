@@ -1,28 +1,27 @@
-"""Fetch and parse Entrackr RSS feed and optional article metadata."""
+"""Multi-source RSS scraper (Entrackr, Inc42, YourStory, ET Tech) using PoliteHTTPClient."""
 
 from __future__ import annotations
 
 import html
-import json
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Optional
+from typing import Iterable, Optional
 
-import httpx
 from bs4 import BeautifulSoup
 
+from entrackr_radar.http_client import PoliteHTTPClient
+from entrackr_radar.logging_config import get_logger
 from entrackr_radar.models import RawArticle
 
-ENTRACKR_RSS_URL = "https://entrackr.com/rss"
-DEFAULT_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/rss+xml, application/xml, text/xml, text/html;q=0.9, */*;q=0.8",
+logger = get_logger("entrackr_radar.scraper")
+
+SOURCE_FEEDS: dict[str, str] = {
+    "entrackr": "https://entrackr.com/rss",
+    "inc42": "https://inc42.com/feed/",
+    "yourstory": "https://yourstory.com/feed",
+    "ettech": "https://economictimes.indiatimes.com/tech/rssfeeds/13357270.cms",
 }
 
 
@@ -42,7 +41,7 @@ def _html_to_clean_text(raw_html: str) -> str:
     if not raw_html:
         return ""
     soup = BeautifulSoup(raw_html, "html.parser")
-    for tag in soup(["script", "style", "img", "figure", "iframe"]):
+    for tag in soup(["script", "style", "img", "figure", "iframe", "noscript"]):
         tag.decompose()
     paragraphs = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
     if paragraphs:
@@ -55,111 +54,117 @@ def _html_to_clean_text(raw_html: str) -> str:
     return text.strip()
 
 
-def fetch_rss_articles(
-    rss_url: str = ENTRACKR_RSS_URL,
-    timeout: float = 20.0,
-) -> list[RawArticle]:
-    """Fetch the latest articles from Entrackr's RSS feed."""
-    with httpx.Client(headers=DEFAULT_HEADERS, timeout=timeout, follow_redirects=True) as client:
-        resp = client.get(rss_url)
-        resp.raise_for_status()
-        xml_text = resp.text
-
+def parse_rss_xml(xml_text: str, source: str) -> list[RawArticle]:
+    """Parse an RSS 2.0 XML feed into RawArticle records."""
     root = ET.fromstring(xml_text)
     dc_ns = "{http://purl.org/dc/elements/1.1/}"
+    content_ns = "{http://purl.org/rss/1.0/modules/content/}"
 
     articles: list[RawArticle] = []
     for item in root.findall(".//item"):
-        title = html.unescape((item.findtext("title") or "").strip())
-        url = (item.findtext("link") or "").strip()
-        if not title or not url:
-            continue
-        pub_date = _parse_pubdate(item.findtext("pubDate") or "")
-        author = (item.findtext(f"{dc_ns}creator") or "").strip()
-        categories = [
-            html.unescape((c.text or "").strip())
-            for c in item.findall("category")
-            if c.text and c.text.strip()
-        ]
-        desc_html = item.findtext("description") or ""
-        body_text = _html_to_clean_text(desc_html)
+        try:
+            title = html.unescape((item.findtext("title") or "").strip())
+            url = (item.findtext("link") or "").strip()
+            if not title or not url:
+                continue
+            pub_date = _parse_pubdate(item.findtext("pubDate") or "")
+            author = (item.findtext(f"{dc_ns}creator") or "").strip()
+            categories = [
+                html.unescape((c.text or "").strip())
+                for c in item.findall("category")
+                if c.text and c.text.strip()
+            ]
+            # Prefer full <content:encoded> (Inc42, YourStory) over shorter <description>
+            encoded_html = item.findtext(f"{content_ns}encoded") or ""
+            desc_html = item.findtext("description") or ""
+            best_html = encoded_html if len(encoded_html) > len(desc_html) else desc_html
+            body_text = _html_to_clean_text(best_html)
 
-        articles.append(
-            RawArticle(
-                title=title,
-                url=url,
-                published_at=pub_date,
-                categories=categories,
-                author=author,
-                description_html=desc_html,
-                body_text=body_text,
+            articles.append(
+                RawArticle(
+                    title=title,
+                    url=url,
+                    published_at=pub_date,
+                    categories=categories,
+                    author=author,
+                    description_html=best_html,
+                    body_text=body_text,
+                    source=source,
+                )
             )
-        )
+        except Exception as exc:
+            logger.warning("Skipping malformed RSS item in %s: %s", source, exc)
+            continue
     return articles
 
 
-def fetch_article_metadata(url: str, timeout: float = 15.0) -> dict[str, list[str]]:
-    """Fetch an Entrackr article page to extract JSON-LD keywords and outbound links."""
-    result: dict[str, list[str]] = {"keywords": [], "outbound_links": []}
+def fetch_source_articles(
+    source: str,
+    http_client: Optional[PoliteHTTPClient] = None,
+    use_cache: bool = True,
+    cache_ttl: int = 1800,
+) -> list[RawArticle]:
+    """Fetch articles for one configured source with error isolation."""
+    feed_url = SOURCE_FEEDS.get(source)
+    if not feed_url:
+        logger.error("Unknown source: %s", source)
+        return []
+
+    own_client = http_client is None
+    client = http_client or PoliteHTTPClient()
     try:
-        with httpx.Client(headers=DEFAULT_HEADERS, timeout=timeout, follow_redirects=True) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            page_html = resp.text
-    except Exception:
-        return result
+        resp = client.get(feed_url, cache_ttl=cache_ttl, use_cache=use_cache)
+        if resp is None or resp.status_code != 200:
+            code = resp.status_code if resp else "blocked/failed"
+            logger.warning("Failed fetching RSS for %s (%s): status=%s", source, feed_url, code)
+            return []
+        articles = parse_rss_xml(resp.text, source=source)
+        logger.info(
+            "Fetched %d articles from %s (cached=%s)", len(articles), source, resp.from_cache
+        )
+        return articles
+    except Exception as exc:
+        logger.exception("Error parsing RSS feed for %s (%s): %s", source, feed_url, exc)
+        return []
+    finally:
+        if own_client:
+            client.close()
 
-    soup = BeautifulSoup(page_html, "html.parser")
-    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
-        raw = (script.string or "").strip()
-        if not raw:
-            continue
-        try:
-            data = json.loads(raw)
-        except Exception:
-            continue
-        items = data if isinstance(data, list) else [data]
-        for obj in items:
-            if not isinstance(obj, dict):
-                continue
-            kws = obj.get("keywords")
-            if isinstance(kws, list):
-                for kw in kws:
-                    if isinstance(kw, str) and kw.strip():
-                        result["keywords"].append(kw.strip())
-            elif isinstance(kws, str) and kws.strip():
-                result["keywords"].extend(k.strip() for k in kws.split(",") if k.strip())
 
-    # Collect non-Entrackr outbound links inside paragraphs
-    blocked = (
-        "entrackr.com",
-        "publive.online",
-        "twitter.com",
-        "x.com",
-        "facebook.com",
-        "instagram.com",
-        "youtube.com",
-        "whatsapp.com",
-        "t.me",
-        "google.com",
-    )
-    for a in soup.select("article a[href], .story-content a[href], p a[href]"):
-        href = (a.get("href") or "").strip()
-        if href.startswith("http") and not any(b in href.lower() for b in blocked):
-            if href not in result["outbound_links"]:
-                result["outbound_links"].append(href)
-
-    result["keywords"] = list(dict.fromkeys(result["keywords"]))
-    return result
+def fetch_all_sources(
+    sources: Iterable[str],
+    http_client: Optional[PoliteHTTPClient] = None,
+    use_cache: bool = True,
+    cache_ttl: int = 1800,
+) -> tuple[list[RawArticle], dict[str, int]]:
+    """Fetch articles from all requested sources; one failing source never stops the rest."""
+    own_client = http_client is None
+    client = http_client or PoliteHTTPClient()
+    all_articles: list[RawArticle] = []
+    counts: dict[str, int] = {}
+    try:
+        for src in sources:
+            items = fetch_source_articles(
+                src, http_client=client, use_cache=use_cache, cache_ttl=cache_ttl
+            )
+            counts[src] = len(items)
+            all_articles.extend(items)
+    finally:
+        if own_client:
+            client.close()
+    return all_articles, counts
 
 
 def extract_outbound_links_from_html(raw_html: str) -> list[str]:
-    """Extract non-Entrackr outbound URLs embedded inside RSS description HTML."""
+    """Extract non-news outbound URLs embedded inside RSS HTML."""
     if not raw_html:
         return []
     soup = BeautifulSoup(raw_html, "html.parser")
     blocked = (
         "entrackr.com",
+        "inc42.com",
+        "yourstory.com",
+        "indiatimes.com",
         "publive.online",
         "twitter.com",
         "x.com",

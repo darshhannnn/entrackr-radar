@@ -1,31 +1,36 @@
-"""Classify funding articles and extract structured startup, round, and founder info."""
+"""Classify funding articles and extract structured startup, round, founder, and scoring info."""
 
 from __future__ import annotations
 
 import re
 from typing import Optional
 
-from entrackr_radar.models import ExtractedContact, ExtractedDeal, RawArticle
+from entrackr_radar.models import ExtractedContact, ExtractedDeal, RawArticle, normalize_company_name
+from entrackr_radar.scoring import detect_product_live, detect_sector, score_deal
 
 # Approximate INR/USD rate used solely for rough USD sorting/filtering
 INR_PER_USD = 85.0
 
 POSITIVE_TITLE_PATTERNS = [
-    re.compile(r"\braises?\b", re.I),
-    re.compile(r"\bset to raise\b", re.I),
-    re.compile(r"\bto raise\b", re.I),
-    re.compile(r"\bleads\b.*\bround\b", re.I),
-    re.compile(r"\bbags\b.*(?:\$|rs\.?|inr|mn|cr|k|funding|round)", re.I),
-    re.compile(r"\bsecures\b.*(?:\$|rs\.?|inr|mn|cr|k|funding|round)", re.I),
-    re.compile(r"\bmops up\b", re.I),
-    re.compile(r"\bscoops up\b", re.I),
-    re.compile(r"\bnets\b.*(?:\$|rs\.?|inr|mn|cr|k|funding|round)", re.I),
-    re.compile(r"\bcloses\b.*(?:\$|rs\.?|inr|mn|cr|k).*\bround\b", re.I),
+    re.compile(r"\braises?\s+(?:\$|rs\.?|inr|₹|over\s+|about\s+|nearly\s+|around\s+|usd|funding|capital|funds|seed|pre-seed|series|\d)", re.I),
+    re.compile(r"\bset\s+to\s+raise\s+(?:\$|rs\.?|inr|₹|over\s+|funds|capital|\d)", re.I),
+    re.compile(r"\bto\s+raise\s+(?:\$|rs\.?|inr|₹|over\s+|funds|capital|\d)", re.I),
+    re.compile(r"\bleads\b.*(?:\$|rs\.?|inr|₹|\bround\b)", re.I),
+    re.compile(r"\bbags\b.*(?:\$|rs\.?|inr|₹|mn|cr|k|funding|round)", re.I),
+    re.compile(r"\bsecures\b.*(?:\$|rs\.?|inr|₹|mn|cr|k|funding|round)", re.I),
+    re.compile(r"\bsnags\b.*(?:\$|rs\.?|inr|₹|mn|cr|k|funding|round)", re.I),
+    re.compile(r"\bmops\s+up\b", re.I),
+    re.compile(r"\bscoops\s+up\b", re.I),
+    re.compile(r"\bnets\b.*(?:\$|rs\.?|inr|₹|mn|cr|k|funding|round)", re.I),
+    re.compile(r"\bcloses\b.*(?:\$|rs\.?|inr|₹|mn|cr|k).*\bround\b", re.I),
     re.compile(r"\b(?:pre-seed|seed|pre-series\s*a|series\s*[a-f])\s*(?:round|funding)\b", re.I),
 ]
 
 NEGATIVE_TITLE_PATTERNS = [
     re.compile(r"^\s*decoding\s*:", re.I),
+    re.compile(r"\braise\s+(?:fears|concerns|questions|alarms|stakes|prices|tariffs|taxes|the\s+bar|eyebrows|doubts)\b", re.I),
+    re.compile(r"\b(?:daily|weekly|monthly)\s+(?:roundup|funding)\b", re.I),
+    re.compile(r"\bstartup\s+news\s+and\s+updates\b", re.I),
     re.compile(r"\bfund\s+(?:i|ii|iii|iv|v|vi|\d+)\b", re.I),
     re.compile(r"\b(?:maiden|venture|vc|debt|credit|growth)\s+fund\b", re.I),
     re.compile(r"\banchor\s+investors\b", re.I),
@@ -33,12 +38,14 @@ NEGATIVE_TITLE_PATTERNS = [
     re.compile(r"\bconverts\s+into\s+public\b", re.I),
     re.compile(r"\bfunding\s+and\s+acquisitions\b", re.I),
     re.compile(r"\bstartup\s+funding\s+(?:rebounds|falls|drops|surges|hits|crosses)\b", re.I),
-    re.compile(r"\b(?:weekly|monthly)\s+funding\b", re.I),
     re.compile(r"\bthis\s+week\s*\[", re.I),
     re.compile(r"\bacquires\b", re.I),
     re.compile(r"\bappoints\b", re.I),
     re.compile(r"\bposts\s+rs\b", re.I),
     re.compile(r"\brevenue\s+in\s+(?:fy|h1|h2|q[1-4])\b", re.I),
+    re.compile(r"\bstruggles\s+to\s+close\b", re.I),
+    re.compile(r"\bin\s+early\s+talks\s+for\s+funding\b", re.I),
+    re.compile(r"\beyes\s+around\s+\w+\s+deals\b", re.I),
 ]
 
 STAGE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -58,7 +65,6 @@ STAGE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("debt", re.compile(r"\b(?:venture\s+)?debt\s+(?:round|funding|financing|facility)\b", re.I)),
 ]
 
-# Leading descriptors that Entrackr places before a startup's name in headlines
 DESCRIPTOR_HEAD_WORDS = (
     r"(?:startup|platform|firm|company|maker|brand|app|provider|network|player|venture|"
     r"marketplace|aggregator|studio|labs?|solutions?|services?|tech|fintech|edtech|"
@@ -104,10 +110,9 @@ HIRING_KEYWORDS = re.compile(
     re.I,
 )
 
-# Phrases that often appear right before founder names after "founded ... by"
 ROLE_PREFIX_RE = re.compile(
     r"^(?:former\s+[A-Z][\w&.\-]*(?:\s*(?:,|and|&)\s*[A-Z][\w&.\-]*)*\s+"
-    r"(?:engineers?|executives?|employees?|leaders?|veterans?|alumni|graduates?|scientists?|researchers?)\s+|"
+    r"(?:engineers?|executives?|execs?|employees?|leaders?|veterans?|alumni|graduates?|scientists?|researchers?)\s+|"
     r"(?:IIT|IIM|BITS|NIT|ISB|Stanford|Harvard|MIT)(?:\s+[A-Z][a-z]+)?\s+"
     r"(?:alumni|graduates?|batchmates?)\s+|"
     r"(?:serial\s+entrepreneurs?|industry\s+veterans?|brothers?|sisters?|siblings?|"
@@ -211,10 +216,9 @@ def is_funding_article(article: RawArticle) -> bool:
         if pos.search(title):
             return True
 
-    # Fallback: check first sentence for explicit funding language
     lead = _first_sentences(article.body_text, 2)
     if re.search(
-        r"\bhas\s+raised\b|\braised\s+(?:\$|rs\.?|inr)\b|\b(?:pre-seed|seed|series\s*[a-d])\s+(?:funding\s+)?round\b",
+        r"\bhas\s+raised\s+(?:\$|rs\.?|inr|₹)|\braised\s+(?:\$|rs\.?|inr|₹)|\b(?:pre-seed|seed|series\s*[a-d])\s+(?:funding\s+)?round\b",
         lead,
         re.I,
     ):
@@ -232,21 +236,20 @@ def _first_sentences(text: str, count: int = 2) -> str:
 
 def _clean_company_candidate(raw: str) -> str:
     s = raw.strip(" :-–—|\"'‘’“”,.")
-    # Strip prefixes like "Exclusive:", "FirstCry-backed", "Bengaluru-based"
     s = re.sub(r"^(?:Exclusive|Breaking|Scoop|Update)\s*:\s*", "", s, flags=re.I)
     s = re.sub(r"^(?:[A-Z][\w.&'-]+-backed\s+)", "", s)
     s = re.sub(r"^(?:[A-Z][\w\s&'-]+-based\s+)", "", s)
+    # Strip possessive founder intro e.g. "Former Nazara, Absolute Sports Execs’ Gaming Startup MetaMob"
+    s = re.sub(r"^.*?[’']s?\s+", "", s) if ("startup " in s.lower() and ("’" in s or "'" in s)) else s
 
-    # Strip descriptor phrase ending in a descriptor noun (e.g., "Enterprise technology startup Isomorph")
     m = re.search(
-        rf"^(?:[\w&/\-]+\s+){{0,5}}{DESCRIPTOR_HEAD_WORDS}\s+([A-Z0-9][\w.&'\-]*(?:\s+[A-Z0-9][\w.&'\-]*){{0,3}})$",
+        rf"^(?:[\w&/\-,’']+\s+){{0,7}}{DESCRIPTOR_HEAD_WORDS}\s+([A-Z0-9][\w.&'\-]*(?:\s+[A-Z0-9][\w.&'\-]*){{0,3}})$",
         s,
         re.I,
     )
     if m:
         s = m.group(1).strip()
 
-    # Strip leading articles
     s = re.sub(r"^(?:the|a|an)\s+", "", s, flags=re.I)
     return s.strip(" :-–—|\"'‘’“”,.")
 
@@ -269,9 +272,9 @@ def extract_company_name(
         if cand:
             return cand
 
-    # Pattern 2: "[Descriptor] <Company> raises/set to raise/bags/secures/mops up/scoops up/nets/closes..."
+    # Pattern 2: "[Descriptor] <Company> raises/bags/secures/snags/mops up..."
     m_raises = re.search(
-        r"^(.+?)\s+(?:is\s+set\s+to\s+raise|set\s+to\s+raise|to\s+raise|raises|raised|bags|secures|mops\s+up|scoops\s+up|nets|closes|lands)\b",
+        r"^(.+?)\s+(?:is\s+set\s+to\s+raise|set\s+to\s+raise|to\s+raise|raises|raised|bags|secures|snags|mops\s+up|scoops\s+up|nets|closes|lands)\b",
         clean_title,
         re.I,
     )
@@ -280,13 +283,11 @@ def extract_company_name(
         if cand:
             return cand
 
-    # Pattern 3: JSON-LD keywords from article page (if fetched)
     if keywords:
         for kw in keywords:
             if kw.lower() not in {"funding", "startup", "snippets", "exclusive", "news"}:
                 return kw
 
-    # Fallback: first capitalized noun phrase in body before "has raised" / "is set to raise"
     lead = _first_sentences(body, 1)
     m_body = re.search(
         r"^(.+?)\s+(?:has\s+emerged|has\s+raised|is\s+set\s+to\s+raise|raised)\b",
@@ -303,7 +304,6 @@ def extract_company_name(
 
 def extract_funding_stage(title: str, body: str) -> str:
     """Extract normalized funding stage from title and lead sentences only."""
-    # Check title first, then lead 2 sentences (avoiding competitor comparisons at article end)
     lead = _first_sentences(body, 2)
     for scope in (title, lead):
         for stage_name, pattern in STAGE_PATTERNS:
@@ -314,11 +314,9 @@ def extract_funding_stage(title: str, body: str) -> str:
 
 def extract_amount(title: str, body: str) -> tuple[Optional[str], Optional[float]]:
     """Extract raw funding amount string and approximate USD millions."""
-    # Check title first, then first sentence only, so earlier rounds mentioned in sentence 2 don't override
     scopes = [title, _first_sentences(body, 1)]
 
     for scope in scopes:
-        # Prefer USD amounts first when both USD and INR equivalent are given in the same scope
         usd_match = re.search(
             r"\$\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(billion|bn|b|million|mn|m|thousand|k)?\b",
             scope,
@@ -336,7 +334,6 @@ def extract_amount(title: str, body: str) -> tuple[Optional[str], Optional[float
             if num >= 1000:
                 return f"${usd_match.group(1)}", round(num / 1_000_000.0, 4)
 
-        # INR amounts (Rs X Cr / Rs X crore / INR X crore / Rs X lakh)
         inr_match = re.search(
             r"(?:Rs\.?|INR|₹)\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*(crore|cr|lakh|lakhs|million|mn)?\b",
             scope,
@@ -382,12 +379,10 @@ def extract_investors(title: str, body: str) -> list[str]:
     lead = _first_sentences(body, 2)
     investors: list[str] = []
 
-    # Check "<Investor> leads ..." in title
     m_title_lead = re.search(r"^(?:Exclusive\s*:\s*)?([A-Z][\w&.\-\s]{1,45}?)\s+leads\b", title.strip())
     if m_title_lead:
         investors.append(m_title_lead.group(1).strip())
 
-    # Check "led by X, with participation from Y" or "from X"
     m_led = re.search(
         r"\bled\s+by\s+([^.;]+?)(?:,\s*with\s+participation\s+from\s+([^.;]+?))?(?:\.|;|\s+taking\b|\s+at\s+a\b|\s+to\s+(?:scale|expand|build))",
         lead,
@@ -412,7 +407,6 @@ def extract_investors(title: str, body: str) -> list[str]:
                     if p not in investors:
                         investors.append(p)
 
-    # Fallback: "raises ... from <Investor>" in title
     if not investors:
         m_from = re.search(r"\bfrom\s+([A-Z][\w&.\-,\s]{1,60}?)(?:\s+at\b|\s+for\b|\s+to\b|$)", title)
         if m_from:
@@ -428,7 +422,6 @@ def extract_city(body: str) -> Optional[str]:
     own_text = "\n\n".join(_company_paragraphs(body, max_paragraphs=6))
     if not own_text:
         return None
-    # Prefer "<City>-based" or "headquartered in <City>" or "based in <City>"
     for city in KNOWN_CITIES:
         if re.search(
             rf"\b{re.escape(city)}-based\b|\b(?:based|headquartered)\s+in\s+{re.escape(city)}\b",
@@ -436,7 +429,6 @@ def extract_city(body: str) -> Optional[str]:
             re.I,
         ):
             return "Bengaluru" if city.lower() == "bangalore" else city
-    # Fallback: first city mention in first 3 company paragraphs
     early = "\n".join(_company_paragraphs(body, max_paragraphs=3))
     for city in KNOWN_CITIES:
         if re.search(rf"\b{re.escape(city)}\b", early):
@@ -451,7 +443,6 @@ def _is_valid_person_name(name: str) -> bool:
     lower_tokens = [t.lower().strip(".") for t in tokens]
     if any(t in NOT_PERSON_WORDS for t in lower_tokens):
         return False
-    # Each token should start with an uppercase letter (allow middle initials like "BSV" or "K.")
     for t in tokens:
         if not re.match(r"^[A-Z][A-Za-z'.\-]*$", t):
             return False
@@ -460,13 +451,10 @@ def _is_valid_person_name(name: str) -> bool:
 
 def _split_founder_names(raw_clause: str) -> list[str]:
     clause = raw_clause.strip(" ,.;:()")
-    # Strip parenthetical notes like "(CEO)" or "(IIT Delhi)"
     clause = re.sub(r"\([^)]*\)", "", clause)
-    # Remove role/background prefixes
     clause = ROLE_PREFIX_RE.sub("", clause).strip(" ,")
-    # Also handle "X, Y, and Z" where a role prefix appears before first name after "by"
     clause = re.sub(
-        r"^(?:former\s+[\w&.\-\s]{2,40}?\s+(?:engineers?|executives?|leaders?|veterans?|alumni)\s+)",
+        r"^(?:former\s+[\w&.\-\s]{2,40}?\s+(?:engineers?|executives?|execs?|leaders?|veterans?|alumni)\s+)",
         "",
         clause,
         flags=re.I,
@@ -476,10 +464,13 @@ def _split_founder_names(raw_clause: str) -> list[str]:
     names: list[str] = []
     for part in parts:
         cand = ROLE_PREFIX_RE.sub("", part.strip(" ,.;:-")).strip()
-        # Strip leading honorifics or titles
         cand = re.sub(r"^(?:Dr\.?|Mr\.?|Ms\.?|Mrs\.?|Prof\.?)\s+", "", cand)
-        # Strip trailing roles like "as CEO"
-        cand = re.sub(r"\s+(?:as\s+)?(?:CEO|CTO|COO|CFO|CPO|MD|Founder|Co-founder).*$", "", cand, flags=re.I).strip()
+        cand = re.sub(
+            r"\s+(?:as\s+)?(?:CEO|CTO|COO|CFO|CPO|MD|Founder|Co-founder).*$",
+            "",
+            cand,
+            flags=re.I,
+        ).strip()
         if _is_valid_person_name(cand) and cand not in names:
             names.append(cand)
     return names
@@ -490,22 +481,24 @@ def extract_founders(body: str, company_name: str) -> list[ExtractedContact]:
     if not body:
         return []
 
-    # Only scan paragraphs up to the first competitor/market-context shift
     scope = " ".join(_company_paragraphs(body, max_paragraphs=9))
     found: dict[str, ExtractedContact] = {}
+    first_comp_word = re.escape(company_name.split()[0]) if company_name.split() else ""
 
-    # Pattern 1: "(Co-)?Founded [in 2022 / four months ago / ...] by <Names>[,|.]"
+    # Pattern 1: "(Co-)?Founded [in 2022 / ...] by <Names>[,|.]"
     p_founded = re.compile(
         r"\b(?:co-?founded|founded|started|launched|set\s+up)\b"
         r"(?:[^.;]{0,70}?)\bby\s+"
-        r"([^.;]+?)(?:,\s*(?:" + re.escape(company_name.split()[0]) + r"|the\s+(?:startup|company|platform|firm|bengaluru|mumbai|delhi|gurugram|hyderabad|pune|chennai)|it\b|which\b)|\.|;|\s+in\s+\d{4}\b)",
+        r"([^.;]+?)(?:,\s*(?:"
+        + first_comp_word
+        + r"|the\s+(?:startup|company|platform|firm|bengaluru|mumbai|delhi|gurugram|hyderabad|pune|chennai)|it\b|which\b)|\.|;|\s+in\s+\d{4}\b)",
         re.I,
     )
     for m in p_founded.finditer(scope):
         for name in _split_founder_names(m.group(1)):
             found.setdefault(name.lower(), ExtractedContact(name=name, role="Co-founder / Founder"))
 
-    # Pattern 2: "<Company>, (co-)founded ... by <Names>,"
+    # Pattern 2: Fallback generic "(co-)founded ... by <Names>"
     p_founded_generic = re.compile(
         r"\b(?:co-?founded|founded)\b(?:[^.;]{0,55}?)\bby\s+([A-Z][^.;]{2,140}?)(?:,|\.|;|\s+aims?\b|\s+builds?\b|\s+operates?\b|\s+offers?\b|\s+develops?\b|\s+is\b|\s+in\s+\d{4}\b)",
         re.I,
@@ -515,18 +508,19 @@ def extract_founders(body: str, company_name: str) -> list[ExtractedContact]:
             for name in _split_founder_names(m.group(1)):
                 found.setdefault(name.lower(), ExtractedContact(name=name, role="Co-founder / Founder"))
 
-    # Pattern 3: "<Name>, (co-)founder (and CEO/CTO/...) of <Company>" or "said <Name>, co-founder"
-    p_quote = re.compile(
-        r"\b([A-Z][a-z]+(?:\s+[A-Z][A-Za-z'.\-]+){1,2})\s*,\s*"
-        r"((?:co-?founder|founder)(?:\s*(?:&|and)\s*(?:CEO|CTO|COO|CFO|CPO|MD|Managing\s+Director))?|"
-        r"(?:CEO|CTO|COO)\s*(?:&|and)\s*(?:co-?founder|founder))",
-        re.I,
+    # Pattern 3: "<Name>, Co-founder & CEO" / "<Name>, founder and CTO" / "Co-founder & CEO <Name>"
+    role_pat = (
+        r"(?i:(?:co-?founder|founder)(?:\s*(?:&|and|,)\s*(?:CEO|CTO|COO|CFO|CPO|MD|Managing\s+Director|Chief\s+\w+\s+Officer))?"
+        r"|(?:CEO|CTO|COO|CPO)\s*(?:&|and)\s*(?:co-?founder|founder))"
     )
-    for m in p_quote.finditer(scope):
+    # Keep name group case-sensitive so lowercase words like "said" are never captured
+    p_name_then_role = re.compile(
+        rf"\b([A-Z][a-z]+(?:\s+[A-Z][A-Za-z'.\-]+){{1,2}})\s*,\s*({role_pat})\b"
+    )
+    for m in p_name_then_role.finditer(scope):
         name = m.group(1).strip()
-        role = m.group(2).strip()
-        # Exclude investor/other-company founders like "Shaadi.com founder Anupam Mittal"
-        prefix = scope[max(0, m.start() - 50) : m.start()]
+        role = re.sub(r"\s+", " ", m.group(2)).strip()
+        prefix = scope[max(0, m.start() - 60) : m.start()]
         if re.search(r"\b(?:angel|investor|participat|partner|ventures|capital)\b", prefix, re.I):
             continue
         if _is_valid_person_name(name):
@@ -536,17 +530,46 @@ def extract_founders(body: str, company_name: str) -> list[ExtractedContact]:
             else:
                 found[key] = ExtractedContact(name=name, role=role)
 
-    # Pattern 4: "led by founder/CEO <Name>" (require explicit leadership title so investors aren't matched)
-    p_led_by = re.compile(
-        rf"\b{re.escape(company_name.split()[0])}\b[^.]{{0,80}}\b(?:led|headed)\s+by\s+"
-        r"(?:founder|co-?founder|CEO|chief\s+executive|managing\s+director)\s+"
-        r"([A-Z][a-z]+(?:\s+[A-Z][A-Za-z'.\-]+){1,2})",
-        re.I,
+    p_role_then_name = re.compile(
+        rf"\b({role_pat})\s+([A-Z][a-z]+(?:\s+[A-Z][A-Za-z'.\-]+){{1,2}})\b"
     )
-    for m in p_led_by.finditer(scope):
-        name = m.group(1).strip()
+    for m in p_role_then_name.finditer(scope):
+        role = re.sub(r"\s+", " ", m.group(1)).strip()
+        name = m.group(2).strip()
+        prefix = scope[max(0, m.start() - 60) : m.start()]
+        stripped_prefix = prefix.rstrip()
+        # If immediately after a sentence boundary or start of text, it's safe
+        at_sentence_start = not stripped_prefix or stripped_prefix[-1] in ".!?:;\"'"
+        if not at_sentence_start:
+            # Skip references to other companies' founders (e.g., "Shaadi.com founder Anupam Mittal", "Juspay founder Vimal Kumar")
+            if re.search(r"(?:\.com|\.in|\.ai|angel|investor|participat|ventures|capital)\s*$", prefix, re.I):
+                continue
+            if re.search(r"\b[A-Z][\w.&'-]+\s+$", prefix) and not (
+                first_comp_word and re.search(rf"\b{first_comp_word}\s+$", prefix, re.I)
+            ):
+                last_word = stripped_prefix.split()[-1].lower()
+                if last_word not in {"said", "its", "the", "and", "with", "by", "including", "startup", "company"}:
+                    continue
         if _is_valid_person_name(name):
-            found.setdefault(name.lower(), ExtractedContact(name=name, role="Founder / CEO"))
+            key = name.lower()
+            if key in found:
+                found[key].role = role
+            else:
+                found[key] = ExtractedContact(name=name, role=role)
+
+    # Pattern 4: "<Company> ... led by founder/CEO <Name>" (requires explicit leadership title)
+    if first_comp_word:
+        p_led_by = re.compile(
+            rf"\b{first_comp_word}\b[^.]{{0,80}}\b(?:led|headed)\s+by\s+"
+            r"(founder|co-?founder|CEO|chief\s+executive|managing\s+director)\s+"
+            r"([A-Z][a-z]+(?:\s+[A-Z][A-Za-z'.\-]+){1,2})",
+            re.I,
+        )
+        for m in p_led_by.finditer(scope):
+            role = m.group(1).strip()
+            name = m.group(2).strip()
+            if _is_valid_person_name(name):
+                found.setdefault(name.lower(), ExtractedContact(name=name, role=role))
 
     return list(found.values())
 
@@ -571,7 +594,6 @@ def extract_summary(body: str, company_name: str) -> str:
     selected: list[str] = []
     if sentences:
         selected.append(sentences[0])
-    # Pick the first sentence that explains what the startup builds/develops/operates
     for sent in sentences[1:5]:
         if re.search(
             r"\b(?:builds?|develops?|operates?|offers?|provides?|enables?|platform|founded|co-founded)\b",
@@ -588,6 +610,7 @@ def extract_summary(body: str, company_name: str) -> str:
 def extract_deal(
     article: RawArticle,
     keywords: Optional[list[str]] = None,
+    target_keywords: Optional[list[str]] = None,
 ) -> ExtractedDeal:
     company_name = extract_company_name(article.title, article.body_text, keywords=keywords)
     funding_stage = extract_funding_stage(article.title, article.body_text)
@@ -598,13 +621,33 @@ def extract_deal(
     hiring_signal = extract_hiring_signal(article.body_text)
     summary = extract_summary(article.body_text, company_name)
     contacts = extract_founders(article.body_text, company_name)
+    sector = detect_sector(article.title, article.body_text)
+    product_live = detect_product_live(article.body_text)
+    fit_score, why_it_fits = score_deal(
+        title=article.title,
+        body=article.body_text,
+        published_at=article.published_at,
+        funding_stage=funding_stage,
+        amount_raw=amount_raw,
+        amount_usd_m=amount_usd_m,
+        sector=sector,
+        hiring_signal=hiring_signal,
+        product_live=product_live,
+        target_keywords=target_keywords,
+    )
 
     return ExtractedDeal(
         article_url=article.url,
         title=article.title,
         published_at=article.published_at,
         company_name=company_name,
+        normalized_company=normalize_company_name(company_name),
+        source=article.source,
         funding_stage=funding_stage,
+        sector=sector,
+        product_live=product_live,
+        fit_score=fit_score,
+        why_it_fits=why_it_fits,
         amount_raw=amount_raw,
         amount_usd_m=amount_usd_m,
         valuation_raw=valuation_raw,

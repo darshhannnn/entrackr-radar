@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import time
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlparse
@@ -14,13 +13,11 @@ import httpx
 from bs4 import BeautifulSoup
 from ddgs import DDGS
 
+from entrackr_radar.http_client import PoliteHTTPClient
+from entrackr_radar.logging_config import get_logger
 from entrackr_radar.models import ExtractedContact
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
+logger = get_logger("entrackr_radar.enricher")
 
 EXCLUDED_DOMAINS = {
     "entrackr.com",
@@ -375,33 +372,33 @@ def check_mx_records(domain: str, timeout: float = 4.0) -> Optional[str]:
     return f"MX ({hosts[0]})"
 
 
-def scrape_public_emails(domain: str, timeout: float = 4.0) -> list[str]:
-    """Scrape publicly listed emails from a company's homepage and contact/careers pages."""
+def scrape_public_emails(
+    domain: str,
+    timeout: float = 5.0,
+    http_client: Optional[PoliteHTTPClient] = None,
+    use_cache: bool = True,
+) -> list[str]:
+    """Politely scrape publicly listed emails from a company's homepage and contact/careers pages."""
     if not domain:
         return []
     found: list[str] = []
     paths = ("", "/contact", "/careers")
-    headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"}
+    own_client = http_client is None
+    client = http_client or PoliteHTTPClient(timeout=timeout)
 
-    with httpx.Client(headers=headers, timeout=timeout, follow_redirects=True) as client:
+    try:
         for path in paths:
             url = f"https://{domain}{path}"
-            try:
-                resp = client.get(url)
-                if resp.status_code >= 400:
-                    continue
-                content_type = resp.headers.get("content-type", "").lower()
-                if "text/html" not in content_type and "text/plain" not in content_type:
-                    continue
-                html_text = resp.text
-            except Exception:
-                # If homepage fails to connect, skip subpaths
+            resp = client.get(url, cache_ttl=86400, use_cache=use_cache, timeout=timeout)
+            if resp is None or resp.status_code >= 400:
                 if path == "":
                     break
                 continue
+            content_type = resp.content_type.lower()
+            if "text/html" not in content_type and "text/plain" not in content_type:
+                continue
 
-            # Extract mailto: links and regex matches
-            soup = BeautifulSoup(html_text, "html.parser")
+            soup = BeautifulSoup(resp.text, "html.parser")
             candidates: list[str] = []
             for a in soup.find_all("a", href=True):
                 href = a["href"].strip()
@@ -419,12 +416,16 @@ def scrape_public_emails(domain: str, timeout: float = 4.0) -> list[str]:
                     continue
                 if em_clean.endswith((".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif", ".css", ".js")):
                     continue
-                # Keep emails belonging to the company domain (or gmail/proton if explicitly on contact page)
                 if em_dom == domain or em_dom.endswith("." + domain):
                     if em_clean not in found:
                         found.append(em_clean)
             if len(found) >= 5:
                 break
+    except Exception as exc:
+        logger.warning("Email scrape error on %s: %s", domain, exc)
+    finally:
+        if own_client:
+            client.close()
     return found
 
 
@@ -517,6 +518,8 @@ def enrich_deal_contacts(
     outbound_links: Optional[list[str]] = None,
     existing_domain: Optional[str] = None,
     skip_linkedin: bool = False,
+    http_client: Optional[PoliteHTTPClient] = None,
+    use_cache: bool = True,
 ) -> EnrichmentResult:
     """Run full contact enrichment: domain -> MX -> website scrape -> LinkedIn -> email matching."""
     founder_names = [c.name for c in contacts if c.role != "Team / General"]
@@ -526,15 +529,22 @@ def enrich_deal_contacts(
     company_linkedin: Optional[str] = None
 
     if not domain:
-        website, domain, company_linkedin = discover_company_online(
-            company_name=company_name,
-            city=city,
-            founder_names=founder_names,
-            outbound_links=outbound_links,
-        )
+        try:
+            website, domain, company_linkedin = discover_company_online(
+                company_name=company_name,
+                city=city,
+                founder_names=founder_names,
+                outbound_links=outbound_links,
+            )
+        except Exception as exc:
+            logger.warning("Domain discovery failed for %s: %s", company_name, exc)
 
     mx_provider = check_mx_records(domain) if domain else None
-    scraped_emails = scrape_public_emails(domain) if domain else []
+    scraped_emails = (
+        scrape_public_emails(domain, http_client=http_client, use_cache=use_cache)
+        if domain
+        else []
+    )
 
     hunter_key = os.getenv("HUNTER_API_KEY", "").strip()
     apollo_key = os.getenv("APOLLO_API_KEY", "").strip()
