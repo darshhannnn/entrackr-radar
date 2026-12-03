@@ -11,6 +11,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from entrackr_radar.dashboard import run_dashboard_server
 from entrackr_radar.db import TrackerDB
 from entrackr_radar.enricher import enrich_deal_contacts
 from entrackr_radar.exporter import export_leads_csv
@@ -798,6 +799,20 @@ def stats(
             f"{row['reply_rate']}%" if row["sent"] else "-",
         )
     console.print(source_table)
+
+
+@app.command()
+def dashboard(
+    host: str = typer.Option("127.0.0.1", "--host", help="Host interface to bind."),
+    port: int = typer.Option(8765, "--port", "-p", help="Local port for the web dashboard."),
+    db_path: Optional[Path] = typer.Option(None, "--db", help="Custom SQLite database path."),
+) -> None:
+    """Launch the live local web dashboard backed directly by SQLite."""
+    console.print(
+        f"Starting Entrackr Radar dashboard at [bold cyan]http://{host}:{port}[/bold cyan] "
+        "(press Ctrl+C to stop)..."
+    )
+    run_dashboard_server(host=host, port=port, db_path=db_path)
 
 
 if __name__ == "__main__":

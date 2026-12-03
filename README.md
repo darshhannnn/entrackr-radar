@@ -45,6 +45,9 @@ uv run entrackr stats
 
 # 9. Export top 20 safe leads (inferred_no_mx excluded by default)
 uv run entrackr export --top 20
+
+# 10. Launch the live local web dashboard (persists hooks, sent status & outcomes to SQLite)
+uv run entrackr dashboard --port 8765
 ```
 
 ## Scoring (`0–100`) & "Why it fits"

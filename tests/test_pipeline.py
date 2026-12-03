@@ -316,3 +316,53 @@ def test_http_client_robots_and_cache(tmp_path: Path) -> None:
         assert hit is not None
         assert hit.from_cache is True
         assert hit.text == "<html>ok</html>"
+
+
+def test_dashboard_http_api(tmp_path: Path) -> None:
+    import json
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    from entrackr_radar.dashboard import make_handler
+
+    db_file = tmp_path / "dash.db"
+    with TrackerDB(db_file) as db:
+        deal_id, _ = db.upsert_deal(
+            ExtractedDeal(
+                article_url="https://entrackr.com/dash-1",
+                title="DashCo raises $2M seed",
+                published_at="2026-12-03T10:00:00+00:00",
+                company_name="DashCo",
+                funding_stage="seed",
+                fit_score=92,
+                why_it_fits="AI/SaaS, $2M seed, today",
+                contacts=[ExtractedContact(name="Jane Doe", email="jane@dash.ai", email_status="inferred_mx_ok")],
+            )
+        )
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db_file))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/data", timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        assert len(data["deals"]) == 1
+        assert data["deals"][0]["company_name"] == "DashCo"
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/deals/{deal_id}/hook",
+            data=json.dumps({"hook": "Loved the launch"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert json.loads(r.read().decode("utf-8"))["ok"] is True
+
+        with TrackerDB(db_file) as db:
+            assert db.get_deal(deal_id)["personalization_hook"] == "Loved the launch"
+    finally:
+        server.shutdown()
+        server.server_close()
+
